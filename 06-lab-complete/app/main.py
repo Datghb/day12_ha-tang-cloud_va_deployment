@@ -19,20 +19,23 @@ import time
 import signal
 import logging
 import json
+import uuid
 from datetime import datetime, timezone
-from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Security, Depends, Request, Response
-from fastapi.security.api_key import APIKeyHeader
+from fastapi import FastAPI, HTTPException, Depends, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import uvicorn
 
 from app.config import settings
+from app.auth import verify_api_key
+from app.cost_guard import check_budget, estimate_cost, get_budget_usage
+from app.rate_limiter import check_rate_limit
+from app.redis_store import get_redis, redis_ping
 
 # Mock LLM (thay bằng OpenAI/Anthropic khi có API key)
-from utils.mock_llm import ask as llm_ask
+from app.mock_llm import ask as llm_ask
 
 # ─────────────────────────────────────────────────────────
 # Logging — JSON structured
@@ -45,56 +48,11 @@ logger = logging.getLogger(__name__)
 
 START_TIME = time.time()
 _is_ready = False
+_in_flight_requests = 0
 _request_count = 0
 _error_count = 0
 
-# ─────────────────────────────────────────────────────────
-# Simple In-memory Rate Limiter
-# ─────────────────────────────────────────────────────────
-_rate_windows: dict[str, deque] = defaultdict(deque)
-
-def check_rate_limit(key: str):
-    now = time.time()
-    window = _rate_windows[key]
-    while window and window[0] < now - 60:
-        window.popleft()
-    if len(window) >= settings.rate_limit_per_minute:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Rate limit exceeded: {settings.rate_limit_per_minute} req/min",
-            headers={"Retry-After": "60"},
-        )
-    window.append(now)
-
-# ─────────────────────────────────────────────────────────
-# Simple Cost Guard
-# ─────────────────────────────────────────────────────────
-_daily_cost = 0.0
-_cost_reset_day = time.strftime("%Y-%m-%d")
-
-def check_and_record_cost(input_tokens: int, output_tokens: int):
-    global _daily_cost, _cost_reset_day
-    today = time.strftime("%Y-%m-%d")
-    if today != _cost_reset_day:
-        _daily_cost = 0.0
-        _cost_reset_day = today
-    if _daily_cost >= settings.daily_budget_usd:
-        raise HTTPException(503, "Daily budget exhausted. Try tomorrow.")
-    cost = (input_tokens / 1000) * 0.00015 + (output_tokens / 1000) * 0.0006
-    _daily_cost += cost
-
-# ─────────────────────────────────────────────────────────
-# Auth
-# ─────────────────────────────────────────────────────────
-api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
-
-def verify_api_key(api_key: str = Security(api_key_header)) -> str:
-    if not api_key or api_key != settings.agent_api_key:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or missing API key. Include header: X-API-Key: <key>",
-        )
-    return api_key
+INSTANCE_ID = os.getenv("INSTANCE_ID", f"agent-{uuid.uuid4().hex[:8]}")
 
 # ─────────────────────────────────────────────────────────
 # Lifespan
@@ -108,6 +66,8 @@ async def lifespan(app: FastAPI):
         "version": settings.app_version,
         "environment": settings.environment,
     }))
+    if not redis_ping():
+        logger.warning(json.dumps({"event": "redis_unavailable_on_startup"}))
     time.sleep(0.1)  # simulate init
     _is_ready = True
     logger.info(json.dumps({"event": "ready"}))
@@ -115,7 +75,15 @@ async def lifespan(app: FastAPI):
     yield
 
     _is_ready = False
-    logger.info(json.dumps({"event": "shutdown"}))
+    logger.info(json.dumps({"event": "shutdown", "in_flight": _in_flight_requests}))
+
+    timeout = 30
+    deadline = time.time() + timeout
+    while _in_flight_requests > 0 and time.time() < deadline:
+        logger.info(json.dumps({"event": "waiting_for_requests", "in_flight": _in_flight_requests}))
+        time.sleep(1)
+
+    logger.info(json.dumps({"event": "shutdown_complete"}))
 
 # ─────────────────────────────────────────────────────────
 # App
@@ -137,15 +105,17 @@ app.add_middleware(
 
 @app.middleware("http")
 async def request_middleware(request: Request, call_next):
-    global _request_count, _error_count
+    global _request_count, _error_count, _in_flight_requests
     start = time.time()
     _request_count += 1
+    _in_flight_requests += 1
     try:
         response: Response = await call_next(request)
         # Security headers
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers.pop("server", None)
+        if "server" in response.headers:
+            del response.headers["server"]
         duration = round((time.time() - start) * 1000, 1)
         logger.info(json.dumps({
             "event": "request",
@@ -158,6 +128,8 @@ async def request_middleware(request: Request, call_next):
     except Exception as e:
         _error_count += 1
         raise
+    finally:
+        _in_flight_requests -= 1
 
 # ─────────────────────────────────────────────────────────
 # Models
@@ -165,12 +137,38 @@ async def request_middleware(request: Request, call_next):
 class AskRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000,
                           description="Your question for the agent")
+    session_id: str | None = Field(
+        default=None,
+        max_length=120,
+        description="Optional conversation session id. Omit to create a new session.",
+    )
 
 class AskResponse(BaseModel):
+    session_id: str
     question: str
     answer: str
     model: str
+    history_messages: int
+    served_by: str
     timestamp: str
+
+
+def _session_key(user_id: str, session_id: str) -> str:
+    return f"session:{user_id}:{session_id}"
+
+
+def _load_history(user_id: str, session_id: str) -> list[dict]:
+    raw = get_redis().get(_session_key(user_id, session_id))
+    return json.loads(raw) if raw else []
+
+
+def _save_history(user_id: str, session_id: str, history: list[dict]) -> None:
+    history = history[-settings.max_history_messages:]
+    get_redis().setex(
+        _session_key(user_id, session_id),
+        settings.session_ttl_seconds,
+        json.dumps(history),
+    )
 
 # ─────────────────────────────────────────────────────────
 # Endpoints
@@ -194,22 +192,27 @@ def root():
 async def ask_agent(
     body: AskRequest,
     request: Request,
-    _key: str = Depends(verify_api_key),
+    user_id: str = Depends(check_rate_limit),
 ):
     """
     Send a question to the AI agent.
 
     **Authentication:** Include header `X-API-Key: <your-key>`
     """
-    # Rate limit per API key
-    check_rate_limit(_key[:8])  # use first 8 chars as key bucket
+    if not _is_ready:
+        raise HTTPException(503, "Agent not ready")
 
-    # Budget check
+    session_id = body.session_id or str(uuid.uuid4())
+    history = _load_history(user_id, session_id)
+
+    # Reserve a conservative input budget before calling the LLM.
     input_tokens = len(body.question.split()) * 2
-    check_and_record_cost(input_tokens, 0)
+    check_budget(user_id, estimate_cost(input_tokens, 0))
 
     logger.info(json.dumps({
         "event": "agent_call",
+        "user_id": user_id,
+        "session_id": session_id,
         "q_len": len(body.question),
         "client": str(request.client.host) if request.client else "unknown",
     }))
@@ -217,13 +220,23 @@ async def ask_agent(
     answer = llm_ask(body.question)
 
     output_tokens = len(answer.split()) * 2
-    check_and_record_cost(0, output_tokens)
+    check_budget(user_id, estimate_cost(0, output_tokens))
+
+    now = datetime.now(timezone.utc).isoformat()
+    history.extend([
+        {"role": "user", "content": body.question, "timestamp": now},
+        {"role": "assistant", "content": answer, "timestamp": now},
+    ])
+    _save_history(user_id, session_id, history)
 
     return AskResponse(
+        session_id=session_id,
         question=body.question,
         answer=answer,
         model=settings.llm_model,
-        timestamp=datetime.now(timezone.utc).isoformat(),
+        history_messages=len(history[-settings.max_history_messages:]),
+        served_by=INSTANCE_ID,
+        timestamp=now,
     )
 
 
@@ -236,6 +249,7 @@ def health():
         "status": status,
         "version": settings.app_version,
         "environment": settings.environment,
+        "instance_id": INSTANCE_ID,
         "uptime_seconds": round(time.time() - START_TIME, 1),
         "total_requests": _request_count,
         "checks": checks,
@@ -248,7 +262,30 @@ def ready():
     """Readiness probe. Load balancer stops routing here if not ready."""
     if not _is_ready:
         raise HTTPException(503, "Not ready")
-    return {"ready": True}
+    if not redis_ping():
+        raise HTTPException(503, "Redis not ready")
+    return {"ready": True, "redis": "ok", "in_flight_requests": _in_flight_requests}
+
+
+@app.get("/sessions/{session_id}/history", tags=["Agent"])
+def get_history(
+    session_id: str,
+    user_id: str = Depends(verify_api_key),
+):
+    """Return Redis-backed conversation history for this user/session."""
+    history = _load_history(user_id, session_id)
+    if not history:
+        raise HTTPException(404, "Session not found or expired")
+    return {"session_id": session_id, "messages": history, "count": len(history)}
+
+
+@app.delete("/sessions/{session_id}", tags=["Agent"])
+def delete_history(
+    session_id: str,
+    user_id: str = Depends(verify_api_key),
+):
+    get_redis().delete(_session_key(user_id, session_id))
+    return {"deleted": session_id}
 
 
 @app.get("/metrics", tags=["Operations"])
@@ -258,9 +295,7 @@ def metrics(_key: str = Depends(verify_api_key)):
         "uptime_seconds": round(time.time() - START_TIME, 1),
         "total_requests": _request_count,
         "error_count": _error_count,
-        "daily_cost_usd": round(_daily_cost, 4),
-        "daily_budget_usd": settings.daily_budget_usd,
-        "budget_used_pct": round(_daily_cost / settings.daily_budget_usd * 100, 1),
+        "budget": get_budget_usage(_key),
     }
 
 

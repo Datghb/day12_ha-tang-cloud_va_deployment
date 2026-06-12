@@ -26,11 +26,14 @@ Kết hợp TẤT CẢ những gì đã học trong 1 project hoàn chỉnh.
 ├── app/
 │   ├── main.py         # Entry point — kết hợp tất cả
 │   ├── config.py       # 12-factor config
-│   ├── auth.py         # API Key + JWT
-│   ├── rate_limiter.py # Rate limiting
-│   └── cost_guard.py   # Budget protection
+│   ├── auth.py         # API Key authentication
+│   ├── rate_limiter.py # Redis sliding-window rate limiting
+│   ├── cost_guard.py   # Redis monthly budget protection
+│   ├── redis_store.py  # Shared Redis client
+│   └── mock_llm.py     # Local mock LLM
 ├── Dockerfile          # Multi-stage, production-ready
-├── docker-compose.yml  # Full stack
+├── docker-compose.yml  # Full stack: nginx + agent + redis
+├── nginx.conf          # Load balancer config
 ├── railway.toml        # Deploy Railway
 ├── render.yaml         # Deploy Render
 ├── .env.example        # Template
@@ -46,18 +49,25 @@ Kết hợp TẤT CẢ những gì đã học trong 1 project hoàn chỉnh.
 # 1. Setup
 cp .env.example .env
 
-# 2. Chạy với Docker Compose
-docker compose up
+# 2. Chạy với Docker Compose và scale 3 agent instances
+docker compose up --scale agent=3
 
-# 3. Test
+# 3. Test qua Nginx load balancer
 curl http://localhost/health
+curl http://localhost/ready
 
 # 4. Lấy API key từ .env, test endpoint
 API_KEY=$(grep AGENT_API_KEY .env | cut -d= -f2)
 curl -H "X-API-Key: $API_KEY" \
+     -H "X-User-ID: student1" \
      -X POST http://localhost/ask \
      -H "Content-Type: application/json" \
      -d '{"question": "What is deployment?"}'
+
+# 5. Tiếp tục hội thoại bằng session_id trong response
+curl -H "X-API-Key: $API_KEY" \
+     -H "X-User-ID: student1" \
+     http://localhost/sessions/<session_id>/history
 ```
 
 ---
